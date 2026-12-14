@@ -1,0 +1,263 @@
+#!/usr/bin/env node
+import { spawnSync } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { createInterface } from 'node:readline/promises';
+import { fileURLToPath } from 'node:url';
+import { isDeepStrictEqual as equal } from 'node:util';
+import TOML from '@iarna/toml';
+
+const home = resolve(process.env.CODEX_HOME || join(homedir(), '.codex'));
+const config = join(home, 'config.toml');
+const entry = fileURLToPath(new URL('../dist/native/index.js', import.meta.url));
+const provider = { server: 'codex_hud', tool: 'statusline' };
+const server = {
+  command: process.execPath, args: [entry], env: { CODEX_HOME: home },
+  required: false, startup_timeout_sec: 2,
+};
+const usage = 'Usage: bin/native-hud install [--yes] | show [name-or-thread-id] | enable | disable | uninstall | doctor | configure [--layout auto|compact|normal|detailed] [--color on|off] [--activity on|off]';
+const fail = message => { throw new Error(message); };
+
+function read(path, limit = 4194304) {
+  const stat = lstatSync(path, { throwIfNoEntry: false });
+  if (!stat) return null;
+  if (!stat.isFile() || stat.nlink !== 1 || stat.size > limit) fail('Expected a small, regular, unlinked file at ' + path);
+  return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(readFileSync(path));
+}
+
+function save(path, before, after) {
+  if (before === after) return;
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  const temp = path + '.' + randomUUID() + '.tmp';
+  writeFileSync(temp, after, { flag: 'wx', mode: 0o600 });
+  try {
+    if (read(path) !== before) fail('File changed during setup. Please try again.');
+    renameSync(temp, path);
+  } finally {
+    if (existsSync(temp)) unlinkSync(temp);
+  }
+}
+
+function parse(text) {
+  try { return TOML.parse(text); }
+  catch { fail('Cannot validate config.toml. Check its syntax. No settings changed.'); }
+}
+
+const start = '# >>> codex-hud native ';
+const end = '# <<< codex-hud native';
+const selection = 'status_line_provider = { server = "codex_hud", tool = "statusline" }';
+const targets = [
+  ['tui', 'status_line_provider', selection, 'default'],
+  ['features', 'tui_extensions_statusline', 'tui_extensions_statusline = true', false],
+];
+
+// An intact registration remains removable even if Node or the checkout moves.
+const digest = body => createHash('sha256').update(body.replaceAll('\r\n', '\n')).digest('hex');
+function install(text) {
+  const expected = parse(text);
+  if (text.includes(start) || text.includes(end)) {
+    const clean = remove(text);
+    return isActive(expected) ? text : install(clean);
+  }
+  for (const table of ['features', 'tui', 'mcp_servers']) {
+    const value = expected[table];
+    if (value !== undefined && (!value || value.constructor !== Object)) fail('Unsupported TOML table ' + table);
+  }
+  if (expected.mcp_servers?.codex_hud !== undefined) fail('An existing codex_hud MCP server is already configured.');
+  const nl = text.includes('\r\n') ? '\r\n' : '\n';
+  // Insert only our own lines. Never serialize the entire TOML document.
+  const block = (name, body) => [start + name, body, end].join(nl);
+  let next = text;
+  for (const [table, key, line, previous] of targets) {
+    const section = expected[table] ??= {};
+    if (table === 'features' && section[key] === true) continue;
+    if (section[key] !== undefined) {
+      if (section[key] !== previous) fail('Existing ' + table + '.' + key + ' would be overwritten.');
+      // Keep a simple prior assignment (including its comment) verbatim.
+      const matches = [...next.matchAll(new RegExp('^[ \\t]*' + key + '[ \\t]*=[ \\t]*(?:false|"default"|\'default\')[ \\t]*(?:#[^\\r\\n]*)?$', 'gm'))];
+      if (matches.length !== 1) fail('Please remove the existing ' + key + ' explicitly first.');
+      const [old] = matches[0];
+      next = next.replace(old, () => block(table, line + nl + '# prior ' + old));
+    } else {
+      const header = new RegExp('^[ \\t]*\\[' + table + '\\][ \\t]*(?:#[^\\r\\n]*)?$', 'm');
+      if (header.test(next)) next = next.replace(header, row => row + nl + block(table, line));
+      else next += nl + block(table, '[' + table + ']' + nl + line);
+    }
+    section[key] = table === 'features' ? true : provider;
+  }
+  (expected.mcp_servers ??= {}).codex_hud = server;
+  const body = TOML.stringify({ mcp_servers: { codex_hud: server } }).trimEnd().replaceAll('\n', nl);
+  next += nl + block('server ' + digest(body), body) + nl;
+  if (!equal(parse(next), expected)) fail('Unexpected TOML layout. No settings changed.');
+  return next;
+}
+
+function isActive(doc) {
+  return doc.features?.tui_extensions_statusline === true &&
+    equal(doc.tui?.status_line_provider, provider) && equal(doc.mcp_servers?.codex_hud, server);
+}
+
+function remove(text) {
+  if (!text.includes(start) && !text.includes(end)) return text;
+  const expected = parse(text);
+  const changed = 'Managed HUD configuration changed. Inspect marked sections before removing them.';
+  const seen = new Set();
+  const pattern = /^# >>> codex-hud native (server|tui|features)(?: ([a-f0-9]{64}))?\r?\n([\s\S]*?)\r?\n# <<< codex-hud native$/gm;
+  let next = text;
+  for (const match of [...text.matchAll(pattern)].reverse()) {
+    const [chunk, name, hash, body] = match;
+    if (seen.has(name)) fail(changed);
+    seen.add(name);
+    const from = match.index, to = from + chunk.length;
+    const before = text.slice(0, from);
+    const after = next.slice(to);
+    const head = before.replace(/\r?\n$/, '');
+    if (name === 'server') {
+      const registered = parse(body).mcp_servers?.codex_hud;
+      if (hash !== digest(body) || !registered || !equal(expected.mcp_servers?.codex_hud, registered)) fail(changed);
+      delete expected.mcp_servers.codex_hud;
+      if (!Object.keys(expected.mcp_servers).length && !/^\s*\[mcp_servers\]/m.test(head)) delete expected.mcp_servers;
+      next = head + after.replace(/^\r?\n$/, '');
+      continue;
+    }
+    if (hash) fail(changed);
+    const [, key, line, previous] = targets.find(([table]) => table === name);
+    const rows = body.split(/\r?\n/);
+    const ownHeader = rows[0] === '[' + name + ']';
+    if (ownHeader) rows.shift();
+    if (rows.shift() !== line || !equal(expected[name]?.[key], name === 'features' ? true : provider)) fail(changed);
+    if (rows.length) {
+      const prior = rows[0].slice(8);
+      if (rows.length !== 1 || !rows[0].startsWith('# prior ') || !equal(parse(prior), { [key]: previous })) fail(changed);
+      expected[name][key] = previous;
+      next = before + prior + after;
+    } else {
+      delete expected[name][key];
+      // Preserve any settings the owner added to a table we first created.
+      if (ownHeader && Object.keys(expected[name]).length) next = before + '[' + name + ']' + after;
+      else {
+        if (ownHeader) delete expected[name];
+        next = head + after;
+      }
+    }
+  }
+  if (!seen.has('server') || !seen.has('tui') || next.includes(start) || next.includes(end) || !equal(parse(next), expected)) fail(changed);
+  return next;
+}
+
+function supportsProvider() {
+  const cli = spawnSync('codex', ['features', 'list'], { encoding: 'utf8', timeout: 8000 });
+  return cli.status === 0 && /^tui_extensions_statusline\s/m.test(cli.stdout);
+}
+
+function probe() {
+  if (!existsSync(entry)) return false;
+  const input = [
+    ['initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'hud-doctor', version: '1' } }],
+    ['notifications/initialized', {}], ['tools/list', {}],
+    ['resources/read', { uri: 'ui://codex-hud/footer', _meta: {
+      'com.openai/codex-statusline-state': { thread: { model: { display_name: 'HUD-probe' } } },
+    } }],
+  ].map(([method, params], i) => JSON.stringify({ jsonrpc: '2.0', id: i === 1 ? undefined : i, method, params })).join('\n') + '\n';
+  const check = spawnSync(process.execPath, [entry], { input, timeout: 4000, encoding: 'utf8' });
+  try {
+    const replies = check.stdout.trim().split('\n').map(line => JSON.parse(line));
+    const resource = replies.find(r => r.id === 3)?.result?.contents?.[0];
+    const tree = JSON.parse(resource.text);
+    return resource.uri === 'ui://codex-hud/footer' && tree?.type === 'col' &&
+      Array.isArray(tree.children) && tree.children.length > 0 && resource.text.includes('HUD-probe') &&
+      check.status === 0 && replies.some(r => r.id === 0 && r.result?.capabilities?.resources) &&
+      replies.some(r => r.id === 2 && r.result?.tools?.some(tool => tool.name === 'statusline' &&
+        tool._meta?.['openai/ui']?.entrypoints?.some(e => e.type === 'statusline' && e.resourceUri)));
+  } catch { return false; }
+}
+
+async function prompt(callback) {
+  if (!process.stdin.isTTY) fail(usage);
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  try { return await callback(question => rl.question(question)); }
+  finally { rl.close(); }
+}
+
+async function preferences() {
+  if (!existsSync(join(dirname(entry), 'settings.js'))) fail('Run npm run build first.');
+  const { defaultSettings, settingsPath, parseSettings } = await import('../dist/native/settings.js');
+  const path = settingsPath();
+  const before = read(path, 4096);
+  try {
+    return { path, before, parseSettings, values: before == null ? { ...defaultSettings } : parseSettings(before) };
+  } catch { fail('Invalid HUD preferences. Check ' + path); }
+}
+
+async function configure(args) {
+  const { path, before, parseSettings, values } = await preferences();
+  if (!args.length) {
+    await prompt(async ask => {
+      const layout = await ask('Layout (auto, compact, normal, detailed) [' + values.layout + '] ');
+      if (layout) args.push('--layout', layout);
+      for (const key of ['color', 'activity']) {
+        const answer = await ask(key + ' (on/off) [' + (values[key] ? 'on' : 'off') + '] ');
+        if (answer) args.push('--' + key, answer);
+      }
+    });
+  }
+  for (let i = 0; i < args.length; i += 2) {
+    const key = args[i], value = args[i + 1];
+    if (key === '--layout' && value) values.layout = value;
+    else if (['--color', '--activity'].includes(key) && ['on', 'off'].includes(value)) values[key.slice(2)] = value === 'on';
+    else fail(usage);
+  }
+  const updated = JSON.stringify(values, null, 2) + '\n';
+  parseSettings(updated);
+  save(path, before, updated);
+  console.log('Saved ' + path + '. Active HUDs refresh automatically.');
+}
+
+async function main([action, ...args]) {
+  if (action === 'show') {
+    if (args.length > 1) fail(usage);
+    const { show } = await import('../dist/native/expanded.js');
+    return show(args[0]);
+  }
+  if (action === 'configure') return configure(args);
+  if (!action || ['-h', '--help'].includes(action)) return console.log(usage);
+  if (args.length && !(action === 'install' && args.length === 1 && args[0] === '--yes')) fail(usage);
+  const before = read(config);
+  const text = before ?? '';
+  if (action === 'disable' || action === 'uninstall') {
+    const updated = remove(text);
+    if (updated !== text) save(config, before, updated);
+    console.log('No managed HUD configuration remains. Kept preferences. Restart Codex to refresh.');
+    return;
+  }
+  if (action === 'doctor') {
+    const checks = [
+      ['Codex custom status line support', supportsProvider()],
+      ['HUD server handshake', probe()],
+      ['Native provider configured for this checkout', isActive(parse(text))],
+    ];
+    for (const [label, ok] of checks) console.log((ok ? 'OK   ' : 'FAIL ') + label);
+    const { values } = await preferences();
+    console.log('Layout ' + values.layout + ' · color ' + values.color + ' · activity ' + values.activity);
+    if (!checks.every(([, ok]) => ok)) process.exitCode = 1;
+    return;
+  }
+  if (!['install', 'enable'].includes(action)) fail(usage);
+  if (!supportsProvider()) fail('This Codex CLI did not report tui_extensions_statusline. Check codex features list.');
+  if (!probe()) fail('Cannot start the HUD server. Run npm run build and check bin/native-hud doctor.');
+  const { values } = await preferences();
+  const updated = install(text);
+  if (updated === text) return console.log('Native HUD is already enabled.');
+  console.log('Enable the experimental Codex status line and register a local MCP provider in ' + config);
+  console.log('Layout ' + values.layout + '. Undo with bin/native-hud disable.');
+  if (action === 'install' && !args.length && !await prompt(async ask => /^y(es)?$/i.test(await ask('Enable native HUD? [y/N] ')))) return;
+  save(config, before, updated);
+  console.log('Start a new Codex session. Open /statusline to inspect the provider. Run bin/native-hud configure to customize.');
+}
+
+main(process.argv.slice(2)).catch(error => {
+  console.error('native-hud: ' + error.message);
+  process.exitCode = 1;
+});

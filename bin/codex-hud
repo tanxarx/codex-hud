@@ -1169,6 +1169,21 @@ create_session() {
     prepare_launch_profile_home
     prepare_sqlite_home
     
+    # Keep the original built-in status line beside a legacy tmux HUD. Set this
+    # only on this client, after connection selection, and only for our provider.
+    local hud_config="${CODEX_HOME:-$HOME/.codex}/config.toml"
+    if [[ "$LAUNCH_PROFILE" == native && -f "$hud_config" ]] &&
+        grep -Eq 'status_line_provider|codex_hud' "$hud_config" &&
+        node --input-type=commonjs -e '
+          const [root, file] = process.argv.slice(1);
+          const toml = require(require.resolve("@iarna/toml", {paths:[root]}));
+          const config = toml.parse(require("node:fs").readFileSync(file, "utf8"));
+          const provider = config.tui?.status_line_provider;
+          process.exit(provider?.server === "codex_hud" && provider.tool === "statusline" ? 0 : 1);
+        ' "$HUD_DIR" "$hud_config" 2>/dev/null; then
+        CODEX_CLI_COMMAND+=(-c 'tui.status_line_provider="default"')
+    fi
+
     # Build the launch command string from the resolved profile vector.
     # Quote every executable, subcommand, and forwarded argument before
     # embedding the command in the tmux pane shell.

@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Codex HUD · Layout study</title>
+<style>
+*{box-sizing:border-box}
+:root{--bg:#f3f2ed;--panel:#fff;--fg:#242622;--quiet:#666a65;--rule:#d8d9d3;--a:#006c66;--m:#8439a0;--g:#186e35;--y:#976000;--r:#b73030;--shade:#f4f5f3}
+[data-theme=dark]{--bg:#151717;--panel:#202222;--fg:#e8e8df;--quiet:#a5aaa7;--rule:#393d3d;--a:#72ded0;--m:#d3a1ff;--g:#92d88d;--y:#eaba72;--r:#ff8787;--shade:#2b2e2e}
+body{margin:7vh auto;padding:0 4vw;max-width:1090px;background:var(--bg);color:var(--fg);font:16px system-ui}
+header,nav,footer{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+header{justify-content:space-between}h1{font-size:28px;letter-spacing:-1px;font-weight:600}
+button{font:inherit;font-size:14px;padding:8px 14px;cursor:pointer;border:1px solid var(--rule);border-radius:20px;background:transparent;color:inherit}
+button[aria-pressed=true],button:hover{background:var(--fg);color:var(--bg)}nav{margin:16px 0 24px}
+main{border:1px solid var(--rule);background:var(--panel);border-radius:14px;overflow:hidden;box-shadow:0 12px 44px #00000009}
+section{margin:auto;padding:22px;transition:max-width .15s;max-width:100%;font:clamp(12px,1.55vw,16px)/1.55 Menlo,monospace;overflow-wrap:anywhere}
+main>div{padding:11px 18px;text-align:center;background:var(--shade);font-size:13px}
+aside{background:var(--shade);padding:12px;margin:36px 0 12px}
+footer{margin-top:22px;font-size:14px;justify-content:space-between}
+small,footer,main>div,i{color:var(--quiet);font-style:normal}
+b{color:var(--a)}em{color:var(--m);font-style:normal}strong{color:var(--g);font-weight:500}u{color:var(--y);text-decoration:none}mark{background:none;color:var(--r)}
+</style>
+<header><h1>Codex HUD <small> / Layout study</small></h1><button id="theme"></button></header>
+<nav aria-label="Example states"></nav>
+<main><div>codex-hud &nbsp; / &nbsp; zsh</div><section>
+<i>› Check the changes in this branch.</i><p id="reply"></p>
+<aside>› <i>Ask Codex anything</i></aside><div id="hud" aria-live="polite"></div>
+</section></main>
+<footer><span id="note"></span><span>Illustrative session data · Native colors follow your terminal</span></footer>
+<script>
+const root=document.documentElement, theme=document.querySelector('#theme')
+function setTheme(v){root.dataset.theme=v;theme.textContent=v==='dark'?'Light mode':'Dark mode'}
+setTheme(matchMedia('(prefers-color-scheme:dark)').matches?'dark':'light')
+try{setTheme(localStorage.hudTheme||root.dataset.theme)}catch{}
+theme.onclick=()=>{setTheme(root.dataset.theme==='dark'?'light':'dark');try{localStorage.hudTheme=root.dataset.theme}catch{}}
+const states=['Idle','Working','Agents','High context','Low quota','Disconnected','Compact','Detailed']
+function show(s){
+ for(const b of document.querySelectorAll('nav button')) b.setAttribute('aria-pressed',b.textContent===s)
+ const high=s==='High context', low=s==='Low quota', compact=s==='Compact', active=['Working','Agents','Detailed'].includes(s)
+ document.querySelector('section').style.maxWidth=compact?'51ch':'100%'
+ document.querySelector('#reply').textContent=active?'• Checking the rollout parser and running the tests…':'• The checks passed. The branch is ready for review.'
+ const sep=' <i>│</i> ', join=(...a)=>a.join(sep)
+ const model='<b>[GPT-5.6 · xhigh]</b>', name='<em>codex-a1b2c3d4</em>', peers='<strong>● 3 peers</strong>'
+ const lines=compact?[join(name,peers),join(model,'codex-hud <em>main*</em>'),'62% used · 5h 72% left · 7d 84% left']:[
+ join(model,s==='Disconnected'?'<u>○ Agent-link offline</u>':join(name,peers)),
+ join('<b>codex-hud</b> <em>⎇ main*</em> ↑1 · 3 changed','34m'),
+ high?'Context <mark>█████████░ 94% used</mark> · 376k / 400k':'Context <strong>██████░░░░ 62% used</strong> · 248k / 400k',
+ join(low?'5h <mark>█░░░░ 8% left</mark> ↻ 18m':'5h <b>████░ 72% left</b> ↻ 2h 14m','7d <b>████░ 84% left</b> ↻ 3d 8h'),
+ join('Cache <strong>92% hit</strong>','est. expiry 18m','1 compaction')]
+ if(active)lines.push('<u>◉ Reading</u> src/collectors/rollout.ts')
+ if(active&&s!=='Working')lines.push('<em>↳ Researcher · Reviewer</em>')
+ if(active)lines.push('<b>Tasks 3/5</b> · Verify thread isolation')
+ if(s==='Detailed')lines.push('124k in · 114k cached · 24k out','6 MCP · 22 skills · 2 configs · RAM 12/32 GB','Codex 0.177.4 · Thread 0196e162-1019-7443-9054-5320a1b2c3d4')
+ document.querySelector('#hud').innerHTML=lines.map(x=>'<div>'+x+'</div>').join('')
+ document.querySelector('#note').textContent=lines.length+' rows before wrapping'
+}
+for(const s of states){const b=document.createElement('button');b.textContent=s;b.onclick=()=>show(s);document.querySelector('nav').append(b)}
+show('Agents')
+</script></html>
