@@ -7,6 +7,23 @@
 
 # Codex HUD
 
+## Native footer for Codex CLI
+
+On macOS with Node 22 and Codex 0.177.4, run these commands from this checkout.
+
+```sh
+npm ci && npm run build
+bin/native-hud install
+codex
+```
+
+Use `codex`, `codex resume` and `codex fork` as usual. The experimental native
+footer needs no tmux or shell alias. It preserves existing agent-link routing.
+Run `bin/native-hud show` from this checkout in another terminal for an expanded
+view. See [configuration, fallback and optional local plugin](docs/native-hud.md).
+
+## Legacy tmux HUD
+
 This fork adds an agent-link launcher and a Claude-style dashboard to
 [fwyc0573/codex-hud](https://github.com/fwyc0573/codex-hud): exact remote-session
 binding, linked worktree and GitHub details, cache-hit age, optional estimated
